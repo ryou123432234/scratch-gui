@@ -13,7 +13,7 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install dependencies
+      - name: Install scratch-gui dependencies
         run: npm ci || npm install
 
       - name: Build production static site
@@ -22,39 +22,118 @@ jobs:
           ENABLE_SERVICE_WORKER: "1"
         run: npm run webpack
 
-      - name: Generate offline Service Worker (sw.js)
+      - name: Download TurboWarp extensions gallery
+        run: |
+          git clone --depth 1 https://github.com/TurboWarp/extensions.git tw-extensions
+          cd tw-extensions
+          npm ci || npm install
+          npm run build
+          mkdir -p ../build/extensions-gallery
+          cp -r build/* ../build/extensions-gallery/
+          cd ..
+          rm -rf tw-extensions
+
+      - name: Fix manifest.webmanifest for subpath / static hosting
+        run: |
+          node -e '
+          const fs = require("fs");
+          const p = "build/manifest.webmanifest";
+          const m = JSON.parse(fs.readFileSync(p, "utf8"));
+          m.start_url = "./editor.html";
+          m.scope = "./";
+          m.id = "./editor.html";
+          fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
+          '
+
+      - name: Generate offline Service Worker (with extensions interception)
         run: |
           node -e '
           const fs = require("fs");
           const path = require("path");
           const root = "build";
-          const files = ["./"];
+          const files = ["./", "./index.html", "./editor.html"];
+          const seen = new Set(files);
           function walk(dir) {
             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
               const p = path.join(dir, ent.name);
               if (ent.isDirectory()) walk(p);
-              else files.push("./" + path.relative(root, p).replace(/\\\\/g, "/"));
+              else {
+                const rel = "./" + path.relative(root, p).replace(/\\/g, "/");
+                if (rel !== "./sw.js" && !seen.has(rel)) {
+                  seen.add(rel);
+                  files.push(rel);
+                }
+              }
             }
           }
           walk(root);
-          const sw = `const CACHE = "turbowarp-offline-v1";
+
+          const sw = `const CACHE = "turbowarp-offline-ext-v1";
           const ASSETS = ${JSON.stringify(files)};
-          self.addEventListener("install", e => {
-            e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+
+          self.addEventListener("install", (event) => {
+            event.waitUntil(
+              caches.open(CACHE).then(async (cache) => {
+                // ファイル数が多いため個別にキャッシュ（1件失敗しても全体を止めない）
+                await Promise.allSettled(ASSETS.map((url) => cache.add(url)));
+              }).then(() => self.skipWaiting())
+            );
           });
-          self.addEventListener("activate", e => {
-            e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+
+          self.addEventListener("activate", (event) => {
+            event.waitUntil(
+              caches.keys()
+                .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+                .then(() => self.clients.claim())
+            );
           });
-          self.addEventListener("fetch", e => {
-            e.respondWith(caches.match(e.request, { ignoreSearch: true }).then(r => r || fetch(e.request)));
+
+          self.addEventListener("fetch", (event) => {
+            const req = event.request;
+            if (req.method !== "GET") return;
+            const url = new URL(req.url);
+
+            // TurboWarp拡張機能ギャラリーの通信をローカル同梱ファイルへ転送
+            if (url.origin === "https://extensions.turbowarp.org") {
+              const localPath = "./extensions-gallery" + url.pathname;
+              event.respondWith(
+                caches.match(localPath, { ignoreSearch: true }).then((cached) => {
+                  if (cached) return cached;
+                  return fetch(req).catch(() => new Response("Offline", { status: 503 }));
+                })
+              );
+              return;
+            }
+
+            if (url.origin !== self.location.origin) return;
+
+            event.respondWith(
+              caches.match(req, { ignoreSearch: true }).then((cached) => {
+                if (cached) return cached;
+                return fetch(req).then((res) => {
+                  if (res && res.ok && res.type === "basic") {
+                    const copy = res.clone();
+                    caches.open(CACHE).then((c) => c.put(req, copy));
+                  }
+                  return res;
+                }).catch(() => {
+                  if (req.mode === "navigate") {
+                    return caches.match("./editor.html") || caches.match("./index.html");
+                  }
+                  return new Response("Offline", { status: 503 });
+                });
+              })
+            );
           });`;
           fs.writeFileSync(path.join(root, "sw.js"), sw);
-          for (const f of ["index.html", "editor.html", "fullscreen.html"]) {
+
+          const reg = `<script>if("serviceWorker"in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js",{scope:"./"}).catch(function(){});});}</script></body>`;
+          for (const f of ["index.html", "editor.html", "fullscreen.html", "addons.html", "credits.html", "embed.html"]) {
             const fp = path.join(root, f);
             if (!fs.existsSync(fp)) continue;
             let html = fs.readFileSync(fp, "utf8");
-            const reg = `<script>if("serviceWorker"in navigator){navigator.serviceWorker.register("./sw.js");}</script></body>`;
-            html = html.replace("</body>", reg);
+            html = html.replace(/<script>if\("serviceWorker"in navigator\)\{[\s\S]*?\}<\/script>/, "");
+            if (html.includes("</body>")) html = html.replace("</body>", reg);
             fs.writeFileSync(fp, html);
           }
           '
@@ -72,6 +151,6 @@ jobs:
       - name: Upload PWA zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: turbowarp-pwa-offline
+          name: turbowarp-pwa-offline-all-ext
           path: build/
           if-no-files-found: error
