@@ -1,1 +1,77 @@
+name: Build Offline PWA Zip
 
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build production static site
+        env:
+          NODE_ENV: production
+          ENABLE_SERVICE_WORKER: "1"
+        run: npm run webpack
+
+      - name: Generate offline Service Worker (sw.js)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const root = "build";
+          const files = ["./"];
+          function walk(dir) {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, ent.name);
+              if (ent.isDirectory()) walk(p);
+              else files.push("./" + path.relative(root, p).replace(/\\\\/g, "/"));
+            }
+          }
+          walk(root);
+          const sw = `const CACHE = "turbowarp-offline-v1";
+          const ASSETS = ${JSON.stringify(files)};
+          self.addEventListener("install", e => {
+            e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+          });
+          self.addEventListener("activate", e => {
+            e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+          });
+          self.addEventListener("fetch", e => {
+            e.respondWith(caches.match(e.request, { ignoreSearch: true }).then(r => r || fetch(e.request)));
+          });`;
+          fs.writeFileSync(path.join(root, "sw.js"), sw);
+          for (const f of ["index.html", "editor.html", "fullscreen.html"]) {
+            const fp = path.join(root, f);
+            if (!fs.existsSync(fp)) continue;
+            let html = fs.readFileSync(fp, "utf8");
+            const reg = `<script>if("serviceWorker"in navigator){navigator.serviceWorker.register("./sw.js");}</script></body>`;
+            html = html.replace("</body>", reg);
+            fs.writeFileSync(fp, html);
+          }
+          '
+
+      - name: Check all files <= 20MB
+        run: |
+          BIG=$(find build -type f -size +20M)
+          if [ -n "$BIG" ]; then
+            echo "Files over 20MB:"
+            echo "$BIG"
+            exit 1
+          fi
+          echo "All files are 20MB or smaller."
+
+      - name: Upload PWA zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: turbowarp-pwa-offline
+          path: build/
+          if-no-files-found: error
