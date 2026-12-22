@@ -11,7 +11,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install scratch-gui dependencies
         run: npm ci || npm install
@@ -27,9 +27,17 @@ jobs:
           git clone --depth 1 https://github.com/TurboWarp/extensions.git tw-extensions
           cd tw-extensions
           npm ci || npm install
-          npm run build
+          npm run build-production
           mkdir -p ../build/extensions-gallery
-          cp -r build/* ../build/extensions-gallery/
+          if [ -d build ]; then
+            cp -r build/* ../build/extensions-gallery/
+          elif [ -d dist ]; then
+            cp -r dist/* ../build/extensions-gallery/
+          else
+            echo "Build output directory not found!"
+            ls -la
+            exit 1
+          fi
           cd ..
           rm -rf tw-extensions
 
@@ -74,7 +82,6 @@ jobs:
           self.addEventListener("install", (event) => {
             event.waitUntil(
               caches.open(CACHE).then(async (cache) => {
-                // ファイル数が多いため個別にキャッシュ（1件失敗しても全体を止めない）
                 await Promise.allSettled(ASSETS.map((url) => cache.add(url)));
               }).then(() => self.skipWaiting())
             );
@@ -93,7 +100,6 @@ jobs:
             if (req.method !== "GET") return;
             const url = new URL(req.url);
 
-            // TurboWarp拡張機能ギャラリーの通信をローカル同梱ファイルへ転送
             if (url.origin === "https://extensions.turbowarp.org") {
               const localPath = "./extensions-gallery" + url.pathname;
               event.respondWith(
