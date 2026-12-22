@@ -41,6 +41,57 @@ jobs:
           cd ..
           rm -rf tw-extensions
 
+      - name: Download built-in Scratch library assets (images & sounds)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const jsDir = "build/js/pentapod";
+          const outDir = "build/library-assets";
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const md5exts = new Set();
+          for (const fn of fs.readdirSync(jsDir)) {
+            if (!/^library-.*\.js$/.test(fn)) continue;
+            const text = fs.readFileSync(path.join(jsDir, fn), "utf8");
+            for (const m of text.matchAll(/["\x27]([0-9a-f]{32}\.[a-zA-Z0-9]+)["\x27]/g)) {
+              md5exts.add(m[1]);
+            }
+          }
+          const list = [...md5exts];
+          console.log(`Downloading ${list.length} library assets...`);
+
+          async function downloadOne(id) {
+            const dest = path.join(outDir, id);
+            if (fs.existsSync(dest)) return;
+            const url = `https://assets.scratch.mit.edu/internalapi/asset/${id}/get/`;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                const res = await fetch(url);
+                if (res.ok) {
+                  const buf = Buffer.from(await res.arrayBuffer());
+                  fs.writeFileSync(dest, buf);
+                  return;
+                }
+              } catch (_) {}
+              await new Promise(r => setTimeout(r, 300 * attempt));
+            }
+            console.warn("Failed:", id);
+          }
+
+          (async () => {
+            const concurrency = 16;
+            let done = 0;
+            for (let i = 0; i < list.length; i += concurrency) {
+              await Promise.all(list.slice(i, i + concurrency).map(downloadOne));
+              done = Math.min(i + concurrency, list.length);
+              if (done % 160 === 0 || done === list.length) {
+                console.log(`Progress: ${done}/${list.length}`);
+              }
+            }
+          })();
+          '
+
       - name: Fix manifest.webmanifest for subpath / static hosting
         run: |
           node -e '
@@ -53,14 +104,14 @@ jobs:
           fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
           '
 
-      - name: Generate offline Service Worker (with extensions interception)
+      - name: Generate offline Service Worker (extensions + library assets)
         run: |
           node -e '
           const fs = require("fs");
           const path = require("path");
           const root = "build";
-          const files = ["./", "./index.html", "./editor.html"];
-          const seen = new Set(files);
+          const coreAssets = ["./", "./index.html", "./editor.html"];
+          const seen = new Set(coreAssets);
           function walk(dir) {
             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
               const p = path.join(dir, ent.name);
@@ -69,20 +120,26 @@ jobs:
                 const rel = "./" + path.relative(root, p).replace(/\\/g, "/");
                 if (rel !== "./sw.js" && !seen.has(rel)) {
                   seen.add(rel);
-                  files.push(rel);
+                  coreAssets.push(rel);
                 }
               }
             }
           }
           walk(root);
 
-          const sw = `const CACHE = "turbowarp-offline-ext-v1";
-          const ASSETS = ${JSON.stringify(files)};
+          const sw = `const CACHE = "turbowarp-offline-full-v1";
+          const ASSETS = ${JSON.stringify(coreAssets)};
 
           self.addEventListener("install", (event) => {
             event.waitUntil(
               caches.open(CACHE).then(async (cache) => {
-                await Promise.allSettled(ASSETS.map((url) => cache.add(url)));
+                const batchSize = 16;
+                for (let i = 0; i < ASSETS.length; i += batchSize) {
+                  const batch = ASSETS.slice(i, i + batchSize);
+                  await Promise.allSettled(
+                    batch.map((url) => cache.add(new Request(encodeURI(url), { cache: "reload" })))
+                  );
+                }
               }).then(() => self.skipWaiting())
             );
           });
@@ -100,63 +157,38 @@ jobs:
             if (req.method !== "GET") return;
             const url = new URL(req.url);
 
-            if (url.origin === "https://extensions.turbowarp.org") {
-              const localPath = "./extensions-gallery" + url.pathname;
-              event.respondWith(
-                caches.match(localPath, { ignoreSearch: true }).then((cached) => {
-                  if (cached) return cached;
-                  return fetch(req).catch(() => new Response("Offline", { status: 503 }));
-                })
-              );
-              return;
+            // 1. 標準スプライト・背景・コスチューム・音アセットをローカルから返す
+            if (
+              url.origin === "https://assets.scratch.mit.edu" ||
+              url.origin === "https://cdn.assets.scratch.mit.edu"
+            ) {
+              const m = url.pathname.match(/^\\/internalapi\\/asset\\/([^/]+)\\/get\\/?$/);
+              if (m) {
+                const localPath = "./library-assets/" + m[1];
+                event.respondWith(
+                  caches.match(localPath, { ignoreSearch: true }).then((cached) => {
+                    if (cached) return cached;
+                    return fetch(localPath).then((res) => {
+                      if (res && res.ok) {
+                        const copy = res.clone();
+                        caches.open(CACHE).then((c) => c.put(localPath, copy));
+                        return res;
+                      }
+                      return fetch(req);
+                    }).catch(() => new Response("Offline", { status: 503 }));
+                  })
+                );
+                return;
+              }
             }
 
-            if (url.origin !== self.location.origin) return;
-
-            event.respondWith(
-              caches.match(req, { ignoreSearch: true }).then((cached) => {
-                if (cached) return cached;
-                return fetch(req).then((res) => {
-                  if (res && res.ok && res.type === "basic") {
-                    const copy = res.clone();
-                    caches.open(CACHE).then((c) => c.put(req, copy));
-                  }
-                  return res;
-                }).catch(() => {
-                  if (req.mode === "navigate") {
-                    return caches.match("./editor.html") || caches.match("./index.html");
-                  }
-                  return new Response("Offline", { status: 503 });
-                });
-              })
-            );
-          });`;
-          fs.writeFileSync(path.join(root, "sw.js"), sw);
-
-          const reg = `<script>if("serviceWorker"in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js",{scope:"./"}).catch(function(){});});}</script></body>`;
-          for (const f of ["index.html", "editor.html", "fullscreen.html", "addons.html", "credits.html", "embed.html"]) {
-            const fp = path.join(root, f);
-            if (!fs.existsSync(fp)) continue;
-            let html = fs.readFileSync(fp, "utf8");
-            html = html.replace(/<script>if\("serviceWorker"in navigator\)\{[\s\S]*?\}<\/script>/, "");
-            if (html.includes("</body>")) html = html.replace("</body>", reg);
-            fs.writeFileSync(fp, html);
-          }
-          '
-
-      - name: Check all files <= 20MB
-        run: |
-          BIG=$(find build -type f -size +20M)
-          if [ -n "$BIG" ]; then
-            echo "Files over 20MB:"
-            echo "$BIG"
-            exit 1
-          fi
-          echo "All files are 20MB or smaller."
-
-      - name: Upload PWA zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: turbowarp-pwa-offline-all-ext
-          path: build/
-          if-no-files-found: error
+            // 2. TurboWarp拡張機能ギャラリーをローカルから返す
+            if (url.origin === "https://extensions.turbowarp.org") {
+              const rawPath = "./extensions-gallery" + url.pathname;
+              let decodedPath = rawPath;
+              try {
+                decodedPath = "./extensions-gallery" + decodeURIComponent(url.pathname);
+              } catch (_) {}
+              event.respondWith(
+                caches.match(rawPath, { ignoreSearch: true })
+                  .then((res) =>
